@@ -2,6 +2,7 @@ import React, { Suspense, useCallback, useEffect, useRef, useState } from 'react
 import { App as CapacitorApp } from '@capacitor/app';
 import { Capacitor } from '@capacitor/core';
 import {
+  ArrowDown,
   ArrowUp,
   BookOpen,
   CarFront,
@@ -1005,6 +1006,52 @@ export function City3DView({
               </span>
             </button>
           </div>
+          {/* CROUCH & RELOAD BUTTONS (on foot) */}
+          {!hud.inVehicle && !editLayoutMode && (
+            <div className="pointer-events-auto absolute right-[68px] bottom-[148px] flex items-center gap-1.5 touch-none select-none">
+              <button
+                type="button"
+                onClick={() => {
+                  audio.unlock();
+                  engineRef.current?.toggleCrouch();
+                }}
+                className={`flex h-[46px] min-w-[48px] flex-col items-center justify-center rounded-xl border-2 px-1.5 shadow-lg active:scale-90 cursor-pointer transition-colors ${
+                  hud.crouching
+                    ? 'border-amber-200 bg-amber-500 text-slate-950'
+                    : 'border-slate-300/60 bg-slate-950/85 text-slate-100'
+                }`}
+                aria-label="Toggle Crouch"
+                title="Crouch (C / Ctrl)"
+              >
+                <ArrowDown className="h-4 w-4" />
+                <span className="text-[7.5px] font-black uppercase leading-none mt-0.5">
+                  {hud.crouching ? 'Stand' : 'Crouch'}
+                </span>
+              </button>
+              {hud.equippedWeapon !== 'unarmed' && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    audio.unlock();
+                    engineRef.current?.triggerReload();
+                  }}
+                  className={`flex h-[46px] min-w-[48px] flex-col items-center justify-center rounded-xl border-2 px-1.5 shadow-lg active:scale-90 cursor-pointer transition-colors ${
+                    hud.reloading
+                      ? 'border-sky-200 bg-sky-500 text-slate-950'
+                      : 'border-sky-300/70 bg-slate-950/85 text-sky-200'
+                  }`}
+                  aria-label="Reload Weapon"
+                  title="Reload (R)"
+                >
+                  <RotateCw className={`h-4 w-4 ${hud.reloading ? 'animate-spin' : ''}`} />
+                  <span className="text-[7.5px] font-black uppercase leading-none mt-0.5">
+                    {hud.reloading ? '...' : 'Reload'}
+                  </span>
+                </button>
+              )}
+            </div>
+          )}
+
           {/* SCOPE / ADS BUTTON (shown when Sniper / AK-47 / RPG is equipped on foot) */}
           {hasScopedGun && !editLayoutMode && (
             <div className="pointer-events-auto absolute right-[4px] bottom-[152px] touch-none select-none">

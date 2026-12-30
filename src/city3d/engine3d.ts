@@ -10,6 +10,7 @@ import {
   applyBoneModelDelta,
   attachGlbVehicleModel,
   attachGlbWalkerToPlayerRig,
+  attachMixamoCharacterToPlayerRig,
   attachWeaponToRightHand,
   buildArmyJeepModel,
   buildArmyTankModel,
@@ -34,7 +35,10 @@ import {
 import {
   CityGlbLibrary,
   cloneGlbScene,
+  cloneMixamoScene,
   loadCityGlbLibrary,
+  loadMixamoCharacterLibrary,
+  PlayerFbxClipKey,
 } from './glbCache';
 import {
   createAwningTexture,
@@ -158,6 +162,10 @@ export interface City3DHudSnapshot {
   aimTargetHit?: boolean;
   crosshairRecoil?: number;
   adsActive?: boolean;
+  crouching?: boolean;
+  reloading?: boolean;
+  isDead?: boolean;
+  animState?: string;
 }
 
 export interface World3DWaypoint {
@@ -555,6 +563,20 @@ export class City3DEngine {
   private disposableTextures: THREE.Texture[] = [];
   private playerMixer: THREE.AnimationMixer | null = null;
   private playerWalkAction: THREE.AnimationAction | null = null;
+  private mixamoActions: Partial<Record<PlayerFbxClipKey, THREE.AnimationAction>> | null = null;
+  private currentMixamoClip: PlayerFbxClipKey | null = null;
+  private mixamoReady = false;
+  private playerCrouching = false;
+  private crouchEntered = false;
+  private crouchBlend = 0;
+  private playerReloadTimer = 0;
+  private playerHitTimer = 0;
+  private playerMeleeTimer = 0;
+  private playerJumpAnimTimer = 0;
+  private playerDeadTimer = 0;
+  private playerDeathReason = 'WASTED! Recovered at Safe House';
+  private fireAnimHoldTimer = 0;
+  private lastPlayerYaw = Math.PI;
 
   // Dynamic Day/Night references
   private sunLight: THREE.DirectionalLight;
@@ -1177,6 +1199,8 @@ export class City3DEngine {
   }
 
   private async upgradeSceneWithGlbs(): Promise<void> {
+    // Load Mixamo FBX character + 16 animations in parallel with city GLBs
+    const mixamoPromise = loadMixamoCharacterLibrary();
     const assets = await loadCityGlbLibrary();
     if (this.disposed) return;
     this.glbAssets = assets;
@@ -1224,8 +1248,8 @@ export class City3DEngine {
       this.tryUpgradeVehicleRig(this.vehicles[i]);
     }
 
-    // 3. Upgrade hero character to real animated walking GLB
-    if (assets.walker) {
+    // 3. Temporarily attach fallback GLB walker if Mixamo isn't ready yet
+    if (assets.walker && !this.mixamoReady) {
       const walkerClone = cloneGlbScene(assets.walker, true);
       const { mixer, walkAction } = attachGlbWalkerToPlayerRig(
         this.playerRig,
@@ -1238,11 +1262,32 @@ export class City3DEngine {
       );
       this.playerMixer = mixer;
       this.playerWalkAction = walkAction;
-      // Immediately attach currently equipped weapon directly to the GLB RightHand joint
       this.syncPlayerWeaponModel();
     }
 
-    this.showToast('रियल 3D GLB मॉडल लोड हुए!', '#4ade80');
+    this.showToast('रियल 3D मॉडल लोड हुए!', '#4ade80');
+    this.emitHud();
+
+    // 4. Mount Mixamo X Bot FBX character & full 16-clip AnimationMixer state machine
+    const mixamoBundle = await mixamoPromise;
+    if (this.disposed || !mixamoBundle) return;
+    const mixamoClone = cloneMixamoScene(mixamoBundle);
+    const setup = attachMixamoCharacterToPlayerRig(
+      this.playerRig,
+      mixamoClone,
+      mixamoBundle.clips,
+      mixamoBundle.size,
+      mixamoBundle.center,
+      mixamoBundle.minY,
+      castShadow
+    );
+    this.playerMixer?.stopAllAction();
+    this.playerMixer = setup.mixer;
+    this.playerWalkAction = null;
+    this.mixamoActions = setup.actions;
+    this.currentMixamoClip = setup.actions.idle ? 'idle' : setup.actions.aimIdle ? 'aimIdle' : null;
+    this.mixamoReady = true;
+    this.syncPlayerWeaponModel();
     this.emitHud();
   }
 
@@ -3591,7 +3636,13 @@ export class City3DEngine {
       this.keys.add(e.code);
       if (e.code === 'Space' && !e.repeat) this.triggerJump();
       if (e.code === 'KeyE' && !e.repeat) this.triggerEnterExitVehicle();
-      if (e.code === 'KeyR' && !e.repeat) this.triggerPoiAction();
+      if (e.code === 'KeyR' && !e.repeat) {
+        if (this.nearPoiId) this.triggerPoiAction();
+        else this.triggerReload();
+      }
+      if ((e.code === 'KeyC' || e.code === 'ControlLeft') && !e.repeat && !this.activeVehicle) {
+        this.toggleCrouch();
+      }
       if (e.code === 'KeyQ' && !e.repeat && !this.activeVehicle) this.cycleWeapon();
       if (e.code === 'KeyF') this.fireHeld = true;
     };
@@ -3678,6 +3729,91 @@ export class City3DEngine {
   public setFireHeld(held: boolean): void {
     this.fireHeld = held;
     if (held) this.tryFire();
+  }
+
+  public setCrouching(active: boolean): void {
+    const allow = active && !this.activeVehicle && !this.vehicleAnim && this.playerDeadTimer <= 0 && !this.inWater;
+    if (this.playerCrouching === allow) return;
+    this.playerCrouching = allow;
+    this.crouchEntered = false;
+    this.emitHud();
+  }
+
+  public toggleCrouch(): boolean {
+    this.setCrouching(!this.playerCrouching);
+    return this.playerCrouching;
+  }
+
+  public triggerReload(): void {
+    if (this.activeVehicle || this.vehicleAnim || this.playerDeadTimer > 0) return;
+    if (this.playerReloadTimer > 0) return;
+    const eq = this.inventory.equippedWeapon;
+    if (eq === 'unarmed') return;
+    this.audio.unlock();
+    this.playerReloadTimer = this.mixamoActions?.reload
+      ? Math.min(2.0, this.mixamoActions.reload.getClip().duration * 0.72)
+      : 1.25;
+    this.fireCooldown = Math.max(this.fireCooldown, this.playerReloadTimer * 0.85);
+    this.fireHeld = false;
+    this.showToast('RELOADING...', '#38bdf8');
+    if (this.mixamoReady) {
+      this.transitionMixamoClip('reload', 0.1, 1.35, true);
+    }
+    this.emitHud();
+  }
+
+  private transitionMixamoClip(
+    nextKey: PlayerFbxClipKey,
+    fadeDuration = 0.16,
+    timeScale = 1.0,
+    forceRestart = false
+  ): void {
+    if (!this.mixamoActions || !this.playerMixer) return;
+    const nextAction = this.mixamoActions[nextKey];
+    if (!nextAction) return;
+
+    if (this.currentMixamoClip === nextKey && !forceRestart) {
+      nextAction.timeScale = timeScale;
+      return;
+    }
+
+    const prevKey = this.currentMixamoClip;
+    const prevAction = prevKey ? this.mixamoActions[prevKey] : undefined;
+
+    nextAction.enabled = true;
+    nextAction.timeScale = timeScale;
+    nextAction.reset();
+
+    if (prevAction && prevAction !== nextAction) {
+      prevAction.crossFadeTo(nextAction, fadeDuration, false);
+      nextAction.play();
+    } else {
+      nextAction.fadeIn(fadeDuration).play();
+    }
+    this.currentMixamoClip = nextKey;
+  }
+
+  private startPlayerDeath(reason: string): void {
+    if (this.playerDeadTimer > 0) return;
+    this.playerDeadTimer = this.mixamoActions?.death
+      ? Math.min(3.1, this.mixamoActions.death.getClip().duration)
+      : 1.4;
+    this.playerDeathReason = reason;
+    this.playerCrouching = false;
+    this.playerReloadTimer = 0;
+    this.fireHeld = false;
+    this.adsActive = false;
+    this.vehicleAnim = null;
+    if (this.activeVehicle) {
+      if (this.activeVehicle.rig.rider) this.activeVehicle.rig.rider.visible = false;
+      this.activeVehicle = null;
+      this.playerRig.root.visible = true;
+    }
+    this.showToast('WASTED!', '#f87171');
+    if (this.mixamoReady) {
+      this.transitionMixamoClip('death', 0.14, 1.0, true);
+    }
+    this.emitHud();
   }
 
   public setOnOpenShop(cb: ((shopType: 'gun' | 'jewellery') => void) | null): void {
@@ -4483,7 +4619,7 @@ export class City3DEngine {
   }
 
   public triggerJump(): void {
-    if (this.activeVehicle) return;
+    if (this.activeVehicle || this.playerDeadTimer > 0 || this.vehicleAnim) return;
     if (this.inWater) {
       this.audio.unlock();
       this.pvy = 3.2;
@@ -4493,8 +4629,14 @@ export class City3DEngine {
     if (this.pGrounded) {
       this.audio.unlock();
       this.audio.playJump();
+      this.playerCrouching = false;
+      this.playerReloadTimer = 0;
       this.pvy = 8.8;
       this.pGrounded = false;
+      this.playerJumpAnimTimer = 0.72;
+      if (this.mixamoReady) {
+        this.transitionMixamoClip('jump', 0.08, 1.15, true);
+      }
     }
   }
 
@@ -4554,15 +4696,8 @@ export class City3DEngine {
         this.audio.playCrash();
         this.showToast(`BAILOUT! -${dmg} HP (${kmh} km/h)`, '#f87171');
         if (this.pHp <= 0) {
-          this.pHp = 100;
-          this.wantedHeat = 0;
-          this.wantedStars = 0;
-          this.pendingJewelleryLoot = 0;
-          this.activeRob = null;
-          this.insideMilitaryAlerted = false;
           v.doorTarget = 0;
-          this.fastTravelTo(-82, 122, 'Safe House Villa');
-          this.showToast('WASTED! Bailed out too fast', '#f87171');
+          this.startPlayerDeath('WASTED! Bailed out too fast');
           return;
         }
         v.doorTarget = hasDoor ? 1.25 : 0;
@@ -4742,14 +4877,17 @@ export class City3DEngine {
         this.playerRig.leftArm.rotation.x = -s * 0.55;
         this.playerRig.rightArm.rotation.x = s * 0.55;
       }
-      if (this.playerMixer && this.playerWalkAction) {
+      if (this.mixamoReady) {
+        this.transitionMixamoClip('walk', 0.14, 1.15);
+        this.playerMixer?.update(dt);
+      } else if (this.playerMixer && this.playerWalkAction) {
         this.playerMixer.update(dt * 1.2);
       }
 
       if (p >= 1) {
         anim.phase = anim.hasDoor ? 'entering_door' : 'entering_sit';
         anim.t = 0;
-        anim.dur = anim.hasDoor ? 0.36 : 0.28;
+        anim.dur = anim.hasDoor ? 0.56 : 0.42;
         anim.startX = this.px;
         anim.startZ = this.pz;
         const [seatX, seatZ] = this.getDriverDoorWorldPos(v, 0.22);
@@ -4759,6 +4897,9 @@ export class City3DEngine {
           v.doorTarget = 1.15;
           this.audio.playCarDoor();
         }
+        if (this.mixamoReady) {
+          this.transitionMixamoClip('enterCar', 0.12, 3.2, true);
+        }
       }
       return;
     }
@@ -4767,7 +4908,9 @@ export class City3DEngine {
       const faceCar = Math.atan2(v.x - this.px, v.z - this.pz);
       this.pyaw = faceCar;
       this.playerRig.root.rotation.y = this.pyaw;
-      if (this.playerRig.boneBindings) {
+      if (this.mixamoReady) {
+        this.playerMixer?.update(dt);
+      } else if (this.playerRig.boneBindings) {
         this.applySkinnedHeroPose(0, 0.06, -0.1, 0.08, 0, 0, 0.04, 0.04, 0.08, 1.28, 0.18, 0.35);
       } else {
         this.playerRig.rightArm.rotation.x = THREE.MathUtils.damp(this.playerRig.rightArm.rotation.x, -1.28, 12, dt);
@@ -4778,7 +4921,7 @@ export class City3DEngine {
       if (p >= 1) {
         anim.phase = 'entering_sit';
         anim.t = 0;
-        anim.dur = 0.32;
+        anim.dur = 0.42;
         anim.startX = this.px;
         anim.startZ = this.pz;
       }
@@ -4792,7 +4935,9 @@ export class City3DEngine {
       this.py = this.getGroundHeight(this.px, this.pz) - e * 0.22;
       this.playerRig.root.position.set(this.px, this.py, this.pz);
       this.playerRig.hips.position.y = THREE.MathUtils.lerp(this.playerRig.hipsRestY, 0.54, e);
-      if (this.playerRig.boneBindings) {
+      if (this.mixamoReady) {
+        this.playerMixer?.update(dt);
+      } else if (this.playerRig.boneBindings) {
         this.applySkinnedHeroPose(0, THREE.MathUtils.lerp(0.1, 0.42, e), 0, 0, THREE.MathUtils.lerp(0, 0.72, e), THREE.MathUtils.lerp(0, 0.72, e), THREE.MathUtils.lerp(0.05, 0.85, e), THREE.MathUtils.lerp(0.05, 0.85, e), 0.25, 0.55, 0.35, 0.35);
       } else {
         this.playerRig.spine.rotation.x = THREE.MathUtils.lerp(0.1, 0.45, e);
@@ -4838,7 +4983,12 @@ export class City3DEngine {
       this.py = this.getGroundHeight(sx, sz);
       this.playerRig.root.position.set(this.px, this.py, this.pz);
       this.playerRig.hips.position.y = THREE.MathUtils.lerp(0.58, this.playerRig.hipsRestY - 0.04, p);
-      if (this.playerRig.boneBindings) {
+      if (this.mixamoReady) {
+        if (this.currentMixamoClip !== 'exitCar') {
+          this.transitionMixamoClip('exitCar', 0.1, 3.8, true);
+        }
+        this.playerMixer?.update(dt);
+      } else if (this.playerRig.boneBindings) {
         this.applySkinnedHeroPose(0, THREE.MathUtils.lerp(0.38, 0.08, p), 0, 0, THREE.MathUtils.lerp(0.55, 0.05, p), THREE.MathUtils.lerp(0.55, 0.05, p), 0.25, 0.25, 0.15, 0.45, 0.2, 0.3);
       } else {
         this.playerRig.spine.rotation.x = THREE.MathUtils.lerp(0.38, 0.08, p);
@@ -4846,7 +4996,7 @@ export class City3DEngine {
       if (p >= 1) {
         anim.phase = 'exiting_step';
         anim.t = 0;
-        anim.dur = 0.36;
+        anim.dur = 0.42;
         anim.startX = this.px;
         anim.startZ = this.pz;
       }
@@ -4867,7 +5017,12 @@ export class City3DEngine {
       this.playerRig.root.position.set(this.px, this.py, this.pz);
       this.playerRig.root.rotation.x = Math.sin(p * Math.PI) * 1.15;
       this.playerRig.hips.position.y = THREE.MathUtils.lerp(0.56, this.playerRig.hipsRestY, p);
-      if (this.playerRig.boneBindings) {
+      if (this.mixamoReady) {
+        if (this.currentMixamoClip !== 'hitReaction') {
+          this.transitionMixamoClip('hitReaction', 0.08, 1.4, true);
+        }
+        this.playerMixer?.update(dt);
+      } else if (this.playerRig.boneBindings) {
         this.applySkinnedHeroPose(0, 0.25 * (1 - p), 0, 0, 0.4 * (1 - p), -0.25 * (1 - p), 0.55 * (1 - p), 0.4 * (1 - p), 0.8 * (1 - p), 0.8 * (1 - p), 0.4, 0.4);
       } else {
         this.playerRig.leftArm.rotation.x = -0.8 * (1 - p);
@@ -4884,7 +5039,10 @@ export class City3DEngine {
       this.playerRig.root.position.set(this.px, this.py, this.pz);
       this.walkPhase += dt * 9;
       const s = Math.sin(this.walkPhase) * (1 - p);
-      if (this.playerRig.boneBindings) {
+      if (this.mixamoReady) {
+        this.transitionMixamoClip('walk', 0.14, 1.0);
+        this.playerMixer?.update(dt);
+      } else if (this.playerRig.boneBindings) {
         this.applySkinnedHeroPose(s * 0.05, 0.05, -s * 0.06, 0, s * 0.42, -s * 0.42, 0.12, 0.12, -s * 0.3, s * 0.3, 0.18, 0.18);
       } else {
         this.playerRig.leftLeg.rotation.x = s * 0.5;
@@ -4898,7 +5056,9 @@ export class City3DEngine {
       this.playerRig.body.rotation.set(0, 0, 0);
       this.playerRig.root.rotation.x = 0;
       this.playerRig.hips.position.y = this.playerRig.hipsRestY;
-      if (this.playerRig.boneBindings) this.resetSkinnedHeroPose();
+      if (this.mixamoReady) {
+        this.transitionMixamoClip(this.inventory.equippedWeapon !== 'unarmed' ? 'aimIdle' : 'idle', 0.18, 1.0);
+      } else if (this.playerRig.boneBindings) this.resetSkinnedHeroPose();
       else {
         this.playerRig.spine.rotation.set(0, 0, 0);
         this.playerRig.leftLeg.rotation.x = 0;
@@ -5043,7 +5203,7 @@ export class City3DEngine {
   }
 
   private tryFire(): void {
-    if (this.fireCooldown > 0) return;
+    if (this.fireCooldown > 0 || this.playerDeadTimer > 0 || this.playerReloadTimer > 0) return;
     this.audio.unlock();
     const isTank = this.activeVehicle?.kind === 'tank';
     const isAircraft = this.activeVehicle?.kind === 'jet' || this.activeVehicle?.kind === 'heli';
@@ -5055,7 +5215,10 @@ export class City3DEngine {
       // Quick unarmed punch swing & close-range melee check
       this.fireCooldown = spec.fireRate;
       this.pyaw = this.camYaw;
-      if (this.playerRig.boneBindings) {
+      this.playerMeleeTimer = 0.52;
+      if (this.mixamoReady) {
+        this.transitionMixamoClip('jabCross', 0.08, 2.0, true);
+      } else if (this.playerRig.boneBindings) {
         this.applySkinnedHeroPose(0, 0.12, -0.25, 0.25, 0, 0, 0.08, 0.08, -0.25, 1.65, 0.3, 0.25);
       } else {
         this.playerRig.rightArm.rotation.x = -1.65;
@@ -5134,7 +5297,10 @@ export class City3DEngine {
     } else {
       this.pyaw = this.camYaw;
       this.playerRig.root.rotation.y = this.pyaw;
-      if (this.playerRig.boneBindings) {
+      this.fireAnimHoldTimer = 0.28;
+      if (this.mixamoReady) {
+        this.transitionMixamoClip('fireRifle', 0.06, 1.5, this.currentMixamoClip !== 'fireRifle');
+      } else if (this.playerRig.boneBindings) {
         this.applySkinnedHeroPose(0, 0.04, -0.14, 0.14, 0, 0, 0.04, 0.04, 0.1, 1.55, 0.16, 0.08);
       } else {
         this.playerRig.rightArm.rotation.x = -1.55;
@@ -5933,7 +6099,27 @@ export class City3DEngine {
     }
 
     const move = this.readMoveInput();
-    if (this.vehicleAnim) {
+    if (this.playerDeadTimer > 0) {
+      this.playerDeadTimer -= dt;
+      if (this.mixamoReady && this.playerMixer) {
+        this.transitionMixamoClip('death', 0.12, 1.0);
+        this.playerMixer.update(dt);
+      }
+      this.playerRig.root.position.set(this.px, this.getGroundHeight(this.px, this.pz), this.pz);
+      if (this.playerDeadTimer <= 0) {
+        this.pHp = 100;
+        this.wantedHeat = 0;
+        this.wantedStars = 0;
+        this.pendingJewelleryLoot = 0;
+        this.activeRob = null;
+        this.insideMilitaryAlerted = false;
+        this.fastTravelTo(-82, 122, 'Safe House Villa');
+        if (this.mixamoReady) {
+          this.transitionMixamoClip(this.inventory.equippedWeapon !== 'unarmed' ? 'aimIdle' : 'idle', 0.2, 1.0, true);
+        }
+        this.showToast(this.playerDeathReason, '#f87171');
+      }
+    } else if (this.vehicleAnim) {
       const animVehicle = this.vehicleAnim.vehicle;
       this.updateVehicleEntryExitAnim(dt);
       this.applyVehicleDoorAngle(animVehicle, dt);
@@ -6021,15 +6207,22 @@ export class City3DEngine {
       this.showToast('SWIMMING!', '#38bdf8');
     }
 
-    const baseSpeed = mag > 0.65 ? 10.2 : 5.8;
-    const moveSpeed = (this.inWater ? baseSpeed * 0.42 : baseSpeed) * (this.adsActive ? 0.5 : 1);
+    const baseSpeed = this.playerCrouching ? 3.2 : mag > 0.65 ? 10.2 : 5.8;
+    const moveSpeed = (this.inWater ? baseSpeed * 0.42 : baseSpeed) * (this.adsActive ? 0.52 : 1);
 
-    // Decay weapon recoil & aim hold smoothly (keep aimed pose locked during ADS)
+    // Decay action timers cleanly
     this.recoilTimer = Math.max(0, this.recoilTimer - dt);
+    this.fireAnimHoldTimer = Math.max(0, this.fireAnimHoldTimer - dt);
+    this.playerReloadTimer = Math.max(0, this.playerReloadTimer - dt);
+    this.playerHitTimer = Math.max(0, this.playerHitTimer - dt);
+    this.playerMeleeTimer = Math.max(0, this.playerMeleeTimer - dt);
+    this.playerJumpAnimTimer = Math.max(0, this.playerJumpAnimTimer - dt);
+    this.crouchBlend = THREE.MathUtils.damp(this.crouchBlend, this.playerCrouching ? 1 : 0, 10, dt);
+
     const targetAim = this.adsActive || this.fireHeld || this.recoilTimer > 0 ? 1 : 0;
     this.aimBlend = THREE.MathUtils.damp(this.aimBlend, targetAim, 12, dt);
     const recoilKick = this.recoilTimer > 0 ? Math.sin((this.recoilTimer / 0.2) * Math.PI) : 0;
-    const isSprint = mag > 0.65 && !this.inWater && !this.adsActive;
+    const isSprint = mag > 0.65 && !this.inWater && !this.adsActive && !this.playerCrouching;
     const isAirborne = !this.pGrounded && !this.inWater;
     const hasWeapon = this.inventory.equippedWeapon !== 'unarmed';
     const restHipY = this.playerRig.hipsRestY;
@@ -6205,15 +6398,80 @@ export class City3DEngine {
       if (Math.abs(this.py - groundY) < 0.015) this.py = groundY;
     }
 
-    // Update GLB Walk animation clip if embedded (character-large.glb is driven procedurally via boneBindings!)
-    if (this.playerMixer && this.playerWalkAction) {
+    // Update Mixamo FBX AnimationMixer state machine (Idle, Walk, Run, Aim, Fire, Reload, Jump, Death, Strafe, Crouch, Hit, Melee)
+    if (this.mixamoReady && this.playerMixer && this.mixamoActions) {
+      let yawDelta = this.pyaw - this.lastPlayerYaw;
+      while (yawDelta > Math.PI) yawDelta -= Math.PI * 2;
+      while (yawDelta < -Math.PI) yawDelta += Math.PI * 2;
+      const yawRate = yawDelta / Math.max(0.001, dt);
+      this.lastPlayerYaw = this.pyaw;
+
+      // Lateral vs forward movement relative to facing yaw for crisp left/right strafe detection
+      const pFwdX = Math.sin(this.pyaw);
+      const pFwdZ = Math.cos(this.pyaw);
+      const pRightX = -Math.cos(this.pyaw);
+      const pRightZ = Math.sin(this.pyaw);
+      const moveNorm = Math.max(0.01, mag);
+      const wishDirX = wishX / moveNorm;
+      const wishDirZ = wishZ / moveNorm;
+      const fwdDot = mag > 0.08 ? wishDirX * pFwdX + wishDirZ * pFwdZ : 0;
+      const rightDot = mag > 0.08 ? wishDirX * pRightX + wishDirZ * pRightZ : 0;
+      const isStrafing =
+        mag > 0.12 &&
+        (this.adsActive || (hasWeapon && Math.abs(mx) > 0.35 && Math.abs(my) < 0.45)) &&
+        Math.abs(rightDot) > Math.abs(fwdDot) * 0.72;
+
+      if (this.playerReloadTimer > 0) {
+        this.transitionMixamoClip('reload', 0.1, 1.35);
+      } else if (isAirborne || this.playerJumpAnimTimer > 0) {
+        this.transitionMixamoClip('jump', 0.08, 1.15);
+      } else if (this.playerHitTimer > 0) {
+        this.transitionMixamoClip('hitReaction', 0.08, 1.8);
+      } else if (this.playerMeleeTimer > 0) {
+        this.transitionMixamoClip('jabCross', 0.08, 2.0);
+      } else if (this.fireAnimHoldTimer > 0 || (this.fireHeld && hasWeapon)) {
+        this.transitionMixamoClip('fireRifle', 0.08, 1.4);
+      } else if (this.playerCrouching) {
+        if (!this.crouchEntered && this.mixamoActions.crouchEnter) {
+          this.transitionMixamoClip('crouchEnter', 0.14, 2.4, true);
+          this.crouchEntered = true;
+        } else {
+          const enterAct = this.mixamoActions.crouchEnter;
+          const enterDone = !enterAct || enterAct.time >= enterAct.getClip().duration - 0.12;
+          if (enterDone) {
+            this.transitionMixamoClip('crouch', 0.2, mag > 0.08 ? 1.4 : 0.65);
+          }
+        }
+      } else if (isStrafing) {
+        if (rightDot < 0) {
+          this.transitionMixamoClip('strafeLeft', 0.14, this.adsActive ? 0.9 : 1.15);
+        } else {
+          this.transitionMixamoClip('strafeRight', 0.14, this.adsActive ? 0.9 : 1.15);
+        }
+      } else if (mag > 0.65 && !this.inWater && !this.adsActive) {
+        const useFullSprint = mag > 0.88;
+        this.transitionMixamoClip(useFullSprint ? 'running' : 'run', 0.16, useFullSprint ? 1.05 : 1.0);
+      } else if (mag > 0.08) {
+        this.transitionMixamoClip('walk', 0.18, this.inWater ? 0.7 : this.adsActive ? 0.78 : 1.08);
+      } else if (this.adsActive || hasWeapon) {
+        if (yawRate < -2.4 && this.mixamoActions.rightTurn) {
+          this.transitionMixamoClip('rightTurn', 0.16, 1.4);
+        } else {
+          this.transitionMixamoClip('aimIdle', 0.18, 1.0);
+        }
+      } else {
+        this.transitionMixamoClip('idle', 0.22, 0.9);
+      }
+
+      this.playerMixer.update(dt);
+    } else if (this.playerMixer && this.playerWalkAction) {
       const targetRate = mag > 0.08 ? (this.inWater ? 0.65 : isSprint ? 1.5 : this.adsActive ? 0.72 : 1.0) : 0;
       this.playerWalkAction.timeScale = THREE.MathUtils.damp(this.playerWalkAction.timeScale, targetRate, 10, dt);
       this.playerMixer.update(dt);
     }
 
-    // Layer Euler weapon ready/aim pose ONLY for non-SkinnedMesh rigs (boneBindings rigs already handled above!)
-    if (!this.playerRig.boneBindings && (hasWeapon || this.aimBlend > 0.02 || !this.playerRig.isGlbRig)) {
+    // Layer Euler weapon ready/aim pose ONLY for legacy non-Mixamo, non-SkinnedMesh rigs
+    if (!this.mixamoReady && !this.playerRig.boneBindings && (hasWeapon || this.aimBlend > 0.02 || !this.playerRig.isGlbRig)) {
       const readyArmX = hasWeapon && !this.inWater ? -0.64 : this.inWater ? -0.9 : 0;
       const aimArmX = -1.52 - recoilKick * 0.28;
       const targetArmX = THREE.MathUtils.lerp(readyArmX, aimArmX, this.aimBlend);
@@ -6226,7 +6484,7 @@ export class City3DEngine {
       this.glbForePoseX = THREE.MathUtils.damp(this.glbForePoseX, targetForeX, 15, dt);
       this.playerRig.rightArm.rotation.x = this.glbArmPoseX;
       this.playerRig.rightForearm.rotation.x = this.glbForePoseX;
-    } else if (!this.playerRig.boneBindings && mag <= 0.08) {
+    } else if (!this.mixamoReady && !this.playerRig.boneBindings && mag <= 0.08) {
       this.glbArmPoseX = THREE.MathUtils.damp(this.glbArmPoseX, 0, 12, dt);
       this.glbForePoseX = THREE.MathUtils.damp(this.glbForePoseX, -0.12, 12, dt);
       this.playerRig.rightArm.rotation.x = this.glbArmPoseX;
@@ -7038,14 +7296,12 @@ export class City3DEngine {
           this.shakeIntensity = Math.min(0.4, Math.max(this.shakeIntensity, b.isShell ? 0.28 : 0.08));
           hit = true;
           if (this.pHp <= 0) {
-            this.pHp = 100;
-            this.wantedHeat = 0;
-            this.wantedStars = 0;
-            this.pendingJewelleryLoot = 0;
-            this.activeRob = null;
-            this.insideMilitaryAlerted = false;
-            this.fastTravelTo(-82, 122, 'Safe House Villa');
-            this.showToast('WASTED! Recovered at Safe House', '#f87171');
+            this.startPlayerDeath('WASTED! Recovered at Safe House');
+          } else if (!this.activeVehicle && this.playerDeadTimer <= 0 && !this.vehicleAnim) {
+            this.playerHitTimer = 0.48;
+            if (this.mixamoReady) {
+              this.transitionMixamoClip('hitReaction', 0.08, 1.8, true);
+            }
           }
         }
       } else if (!hit) {
@@ -7216,9 +7472,10 @@ export class City3DEngine {
       this.gradePass.uniforms.uSpeedBlur.value = inVeh ? Math.max(0, (speedRatio - 0.38) * 1.4) : 0;
     }
 
-    // Slightly lower GTA-style focus height + organic sprinting head-bob
+    // Slightly lower GTA-style focus height + organic sprinting head-bob + crouch dip
     const bobY = isSprintingOnFoot ? Math.sin(this.runBobPhase * 2) * 0.055 : 0;
-    const focusY = this.py + (inVeh ? 1.55 : isAds ? 1.56 : 1.38) + bobY;
+    const crouchDip = inVeh ? 0 : this.crouchBlend * 0.42;
+    const focusY = this.py + (inVeh ? 1.55 : isAds ? 1.56 : 1.38) - crouchDip + bobY;
     _vecB.set(this.px, focusY, this.pz);
     this.camTargetPos.lerp(_vecB, Math.min(1, dt * (isAds ? 20 : 11.5)));
 
@@ -7423,6 +7680,10 @@ export class City3DEngine {
       aimTargetHit: this.aimTargetHit,
       crosshairRecoil: this.crosshairRecoil,
       adsActive: this.adsActive,
+      crouching: this.playerCrouching,
+      reloading: this.playerReloadTimer > 0,
+      isDead: this.playerDeadTimer > 0,
+      animState: this.currentMixamoClip ?? 'idle',
     });
   }
 

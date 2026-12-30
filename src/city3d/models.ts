@@ -1,5 +1,24 @@
 import * as THREE from 'three';
 import type { Weapon3DId } from '../story';
+import type { PlayerFbxClipKey } from './glbCache';
+
+export type PlayerAnimState =
+  | 'idle'
+  | 'walk'
+  | 'run'
+  | 'aim'
+  | 'fire'
+  | 'reload'
+  | 'jump'
+  | 'death'
+  | 'strafeLeft'
+  | 'strafeRight'
+  | 'crouch'
+  | 'hit'
+  | 'melee'
+  | 'enterCar'
+  | 'exitCar'
+  | 'rightTurn';
 
 export type PlayerBoneKey =
   | 'hips'
@@ -56,6 +75,8 @@ export interface PlayerRig {
   rightHand?: THREE.Object3D;
   hipsRestY: number;
   isGlbRig?: boolean;
+  isMixamoRig?: boolean;
+  mixamoHolder?: THREE.Group;
   boneBindings?: Partial<Record<PlayerBoneKey, BonePoseBinding>>;
   weaponSocket: THREE.Group;
   weaponModels: Partial<Record<Weapon3DId, THREE.Group>>;
@@ -3155,4 +3176,161 @@ export function attachGlbWalkerToPlayerRig(
     return { mixer, walkAction };
   }
   return { mixer: null, walkAction: null };
+}
+
+export interface MixamoRigSetup {
+  mixer: THREE.AnimationMixer;
+  actions: Partial<Record<PlayerFbxClipKey, THREE.AnimationAction>>;
+  holder: THREE.Group;
+}
+
+/**
+ * Mounts the Mixamo X Bot FBX SkinnedMesh (Beta_Surface + Beta_Joints) onto
+ * PlayerRig, replaces any fallback GLB/placeholder mesh, attaches weaponSocket
+ * cleanly inside mixamorigRightHand using the verified rifle-grip basis, and
+ * creates a single AnimationMixer with actions for all loaded FBX clips.
+ */
+export function attachMixamoCharacterToPlayerRig(
+  rig: PlayerRig,
+  clone: THREE.Object3D,
+  clips: Partial<Record<PlayerFbxClipKey, THREE.AnimationClip>>,
+  measuredSize: THREE.Vector3,
+  measuredCenter: THREE.Vector3,
+  measuredMinY: number,
+  castShadow: boolean
+): MixamoRigSetup {
+  // Remove any earlier fallback GLB walker holder so only the Mixamo rig renders
+  for (let i = rig.root.children.length - 1; i >= 0; i--) {
+    const child = rig.root.children[i];
+    if (child !== rig.body && child !== rig.shadow && child.userData.isSharedGlb) {
+      rig.root.remove(child);
+    }
+  }
+  rig.body.visible = false;
+  rig.boneBindings = undefined;
+
+  const targetH = 1.85;
+  const scale = targetH / Math.max(0.1, measuredSize.y);
+  const holder = new THREE.Group();
+  holder.userData.isSharedGlb = true;
+  holder.userData.isMixamoRig = true;
+
+  clone.scale.setScalar(scale);
+  clone.position.set(
+    -measuredCenter.x * scale,
+    -measuredMinY * scale,
+    -measuredCenter.z * scale
+  );
+
+  let rightHandBone: THREE.Object3D | null = null;
+  let rightForeArmBone: THREE.Object3D | null = null;
+  let hipsBone: THREE.Object3D | null = null;
+  let spineBone: THREE.Object3D | null = null;
+  let headBone: THREE.Object3D | null = null;
+
+  clone.traverse((obj) => {
+    const nm = obj.name || '';
+    if ((obj as THREE.SkinnedMesh).isSkinnedMesh) {
+      const sm = obj as THREE.SkinnedMesh;
+      sm.castShadow = castShadow;
+      sm.receiveShadow = true;
+      sm.frustumCulled = false;
+      sm.userData.isSharedGlb = true;
+
+      if (sm.skeleton) {
+        sm.skeleton.update();
+        for (const b of sm.skeleton.bones) {
+          const bn = b.name.toLowerCase();
+          if (bn === 'mixamorigrighthand' && !rightHandBone) rightHandBone = b;
+          else if (bn === 'mixamorigrightforearm' && !rightForeArmBone) rightForeArmBone = b;
+          else if (bn === 'mixamorighips' && !hipsBone) hipsBone = b;
+          else if (bn === 'mixamorigspine' && !spineBone) spineBone = b;
+          else if (bn === 'mixamorighead' && !headBone) headBone = b;
+        }
+      }
+
+      // Replace shiny default Phong FBX shader with matte Desi Gangster tactical PBR finish
+      const isJoint = /joint/i.test(nm);
+      const mat = new THREE.MeshStandardMaterial({
+        color: isJoint ? 0x22262e : 0xb3362d,
+        roughness: isJoint ? 0.62 : 0.78,
+        metalness: isJoint ? 0.28 : 0.12,
+      });
+      mat.userData.isSharedGlbClone = true;
+      sm.material = mat;
+    } else if ((obj as THREE.Mesh).isMesh) {
+      const m = obj as THREE.Mesh;
+      m.castShadow = castShadow;
+      m.receiveShadow = true;
+      m.userData.isSharedGlb = true;
+    }
+  });
+
+  if (hipsBone) {
+    rig.hips = hipsBone;
+    rig.hipsRestY = (hipsBone as THREE.Object3D).position.y;
+  }
+  if (spineBone) rig.spine = spineBone;
+  if (headBone) rig.head = headBone;
+
+  holder.add(clone);
+  rig.root.add(holder);
+  rig.mixamoHolder = holder;
+  rig.isGlbRig = true;
+  rig.isMixamoRig = true;
+
+  // Mount weaponSocket directly onto mixamorigRightHand using the verified
+  // rifle-aiming hand basis: weapon +X -> hand +Z, weapon +Y -> hand +X (up), weapon +Z -> hand +Y (barrel fwd).
+  const handParent = (rightHandBone ?? rightForeArmBone) as THREE.Object3D | null;
+  if (handParent) {
+    rig.rightHand = handParent;
+    handParent.add(rig.weaponSocket);
+    const invScale = 1 / Math.max(0.001, scale);
+    rig.weaponSocket.scale.setScalar(invScale);
+    const basis = new THREE.Matrix4().makeBasis(
+      new THREE.Vector3(0, 0, 1),
+      new THREE.Vector3(1, 0, 0),
+      new THREE.Vector3(0, 1, 0)
+    );
+    rig.weaponSocket.quaternion.setFromRotationMatrix(basis);
+    rig.weaponSocket.position.set(3.5, 9.5, 2.0);
+  }
+
+  const mixer = new THREE.AnimationMixer(clone);
+  const actions: Partial<Record<PlayerFbxClipKey, THREE.AnimationAction>> = {};
+  const onceClampKeys = new Set<PlayerFbxClipKey>(['death', 'crouchEnter']);
+  const onceResetKeys = new Set<PlayerFbxClipKey>([
+    'jump',
+    'reload',
+    'hitReaction',
+    'jabCross',
+    'enterCar',
+    'exitCar',
+    'rightTurn',
+  ]);
+
+  for (const key of Object.keys(clips) as PlayerFbxClipKey[]) {
+    const clip = clips[key];
+    if (!clip) continue;
+    const action = mixer.clipAction(clip);
+    if (onceClampKeys.has(key)) {
+      action.setLoop(THREE.LoopOnce, 1);
+      action.clampWhenFinished = true;
+    } else if (onceResetKeys.has(key)) {
+      action.setLoop(THREE.LoopOnce, 1);
+      action.clampWhenFinished = false;
+    } else {
+      action.setLoop(THREE.LoopRepeat, Infinity);
+    }
+    actions[key] = action;
+  }
+
+  // Start immediately in idle pose so frame 0 never shows T-pose
+  const startAction = actions.idle ?? actions.aimIdle;
+  if (startAction) {
+    startAction.reset().play();
+    mixer.update(0.016);
+  }
+
+  return { mixer, actions, holder };
 }
