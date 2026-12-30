@@ -1,0 +1,32 @@
+{
+  "id": "/",
+  "name": "Desi Gangster: Cheat Code City",
+  "short_name": "DesiGangster",
+  "description": "An offline 2D top-down open-world action game set in a vibrant Desi city with vehicles, wanted chases, explosive landmarks, and a cheat code phone dialer.",
+  "start_url": "/",
+  "scope": "/",
+  "display": "fullscreen",
+  "orientation": "landscape",
+  "theme_color": "#1a1612",
+  "background_color": "#1a1612",
+  "icons": [
+    {
+      "src": "/pwa-192x192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/pwa-512x512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/pwa-maskable-512x512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "maskable"
+    }
+  ]
+}

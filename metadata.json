@@ -1,0 +1,6 @@
+{
+  "name": "Desi Gangster: Cheat Code City",
+  "description": "An offline 2D top-down open-world action game set in a vibrant Desi city with vehicles, wanted chases, explosive landmarks, and a cheat code phone dialer.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
